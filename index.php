@@ -1,29 +1,121 @@
 <?php
 
 require_once __DIR__ . '/src/SelcomClient.php';
+require_once __DIR__ . '/src/EnvLoader.php';
 
 header('Content-Type: application/json');
+header('X-Powered-By: SelcomeAPI');
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+header('Referrer-Policy: no-referrer');
 
 $method = $_SERVER['REQUEST_METHOD'];
 $action = $_GET['action'] ?? '';
 $input  = json_decode(file_get_contents('php://input'), true) ?? [];
 
-$client = new SelcomClient();
+function sendResponse(int $code, array $data): void
+{
+    http_response_code($code);
+    echo json_encode($data, JSON_PRETTY_PRINT);
+    exit;
+}
 
-try {
-    switch ($action) {
-        case 'create-order':
+function maskKey(string $key): string
+{
+    if (strlen($key) <= 8) {
+        return str_repeat('*', strlen($key));
+    }
+    return substr($key, 0, 4) . str_repeat('*', strlen($key) - 8) . substr($key, -4);
+}
+
+switch ($action) {
+    case 'status':
+        $apiKey    = EnvLoader::get('SELCOM_API_KEY', '');
+        $apiSecret = EnvLoader::get('SELCOM_API_SECRET', '');
+        $vendorId  = EnvLoader::get('SELCOM_VENDOR_ID', '');
+        $baseUrl   = EnvLoader::get('SELCOM_BASE_URL', '');
+
+        $missing = [];
+        if (empty($apiKey))    $missing[] = 'SELCOM_API_KEY';
+        if (empty($apiSecret)) $missing[] = 'SELCOM_API_SECRET';
+        if (empty($vendorId))  $missing[] = 'SELCOM_VENDOR_ID';
+
+        if (!empty($missing)) {
+            sendResponse(503, [
+                'status'        => 'not_configured',
+                'message'       => 'Selcom API credentials are not fully configured',
+                'missing_env'   => $missing,
+                'base_url'      => $baseUrl,
+                'timestamp'     => gmdate('Y-m-d\\TH:i:s\\Z'),
+            ]);
+        }
+
+        $client = new SelcomClient();
+        $testOrderId = 'TEST-' . gmdate('Ymd') . '-' . strtoupper(bin2hex(random_bytes(4)));
+
+        try {
+            $result = $client->orderStatus($testOrderId);
+            $resultCode = $result['resultcode'] ?? null;
+            $resultDesc = $result['result'] ?? '';
+
+            if ($resultCode === 'ILC' || str_contains(strtolower($resultDesc), 'invalid')) {
+                sendResponse(401, [
+                    'status'        => 'invalid_credentials',
+                    'message'       => 'Selcom credentials are invalid or unauthorized',
+                    'result_code'   => $resultCode,
+                    'timestamp'     => gmdate('Y-m-d\\TH:i:s\\Z'),
+                ]);
+            }
+
+            sendResponse(200, [
+                'status'        => 'operational',
+                'message'       => 'Selcom API credentials are valid and reachable',
+                'vendor_id'     => $vendorId,
+                'api_key_mask'  => maskKey($apiKey),
+                'base_url'      => $baseUrl,
+                'result_code'   => $resultCode,
+                'result_desc'   => $resultDesc,
+                'timestamp'     => gmdate('Y-m-d\\TH:i:s\\Z'),
+            ]);
+
+        } catch (Exception $e) {
+            $errorMsg = $e->getMessage();
+
+            if (str_contains($errorMsg, '401') || str_contains($errorMsg, '403')) {
+                sendResponse(401, [
+                    'status'    => 'invalid_credentials',
+                    'message'   => 'Authentication failed - check API key and secret',
+                    'timestamp' => gmdate('Y-m-d\\TH:i:s\\Z'),
+                ]);
+            }
+
+            if (str_contains($errorMsg, 'curl') || str_contains($errorMsg, 'Connection')) {
+                sendResponse(503, [
+                    'status'    => 'unreachable',
+                    'message'   => 'Cannot reach Selcom API server',
+                    'base_url'  => $baseUrl,
+                    'timestamp' => gmdate('Y-m-d\\TH:i:s\\Z'),
+                ]);
+            }
+
+            sendResponse(500, [
+                'status'    => 'error',
+                'message'   => 'Unexpected error during credential verification',
+                'timestamp' => gmdate('Y-m-d\\TH:i:s\\Z'),
+            ]);
+        }
+        break;
+
+    case 'create-order':
+        $client = new SelcomClient();
+        try {
             if ($method !== 'POST') {
-                http_response_code(405);
-                echo json_encode(['error' => 'Method not allowed']);
-                break;
+                sendResponse(405, ['error' => 'Method not allowed']);
             }
             $required = ['order_id', 'amount', 'buyer_phone'];
             foreach ($required as $field) {
                 if (empty($input[$field])) {
-                    http_response_code(400);
-                    echo json_encode(['error' => "Missing field: $field"]);
-                    break 2;
+                    sendResponse(400, ['error' => "Missing field: $field"]);
                 }
             }
             $result = $client->createOrder(
@@ -33,47 +125,52 @@ try {
                 $input['buyer_name'] ?? null,
                 $input['buyer_email'] ?? null
             );
-            echo json_encode(['success' => true, 'data' => $result]);
-            break;
+            sendResponse(201, ['success' => true, 'data' => $result]);
+        } catch (Exception $e) {
+            sendResponse(500, ['error' => $e->getMessage()]);
+        }
+        break;
 
-        case 'wallet-push':
+    case 'wallet-push':
+        $client = new SelcomClient();
+        try {
             if ($method !== 'POST') {
-                http_response_code(405);
-                echo json_encode(['error' => 'Method not allowed']);
-                break;
+                sendResponse(405, ['error' => 'Method not allowed']);
             }
             if (empty($input['order_id']) || empty($input['msisdn'])) {
-                http_response_code(400);
-                echo json_encode(['error' => 'Missing order_id or msisdn']);
-                break;
+                sendResponse(400, ['error' => 'Missing order_id or msisdn']);
             }
             $result = $client->walletPush($input['order_id'], $input['msisdn']);
-            echo json_encode(['success' => true, 'data' => $result]);
-            break;
+            sendResponse(200, ['success' => true, 'data' => $result]);
+        } catch (Exception $e) {
+            sendResponse(500, ['error' => $e->getMessage()]);
+        }
+        break;
 
-        case 'order-status':
-            if (empty($input['order_id']) && empty($_GET['order_id'])) {
-                http_response_code(400);
-                echo json_encode(['error' => 'Missing order_id']);
-                break;
+    case 'order-status':
+        $client = new SelcomClient();
+        try {
+            $orderId = $input['order_id'] ?? $_GET['order_id'] ?? '';
+            if (empty($orderId)) {
+                sendResponse(400, ['error' => 'Missing order_id']);
             }
-            $orderId = $input['order_id'] ?? $_GET['order_id'];
             $result = $client->orderStatus($orderId);
-            echo json_encode(['success' => true, 'data' => $result]);
-            break;
+            sendResponse(200, ['success' => true, 'data' => $result]);
+        } catch (Exception $e) {
+            sendResponse(500, ['error' => $e->getMessage()]);
+        }
+        break;
 
-        case 'payout':
+    case 'payout':
+        $client = new SelcomClient();
+        try {
             if ($method !== 'POST') {
-                http_response_code(405);
-                echo json_encode(['error' => 'Method not allowed']);
-                break;
+                sendResponse(405, ['error' => 'Method not allowed']);
             }
             $required = ['transid', 'amount', 'msisdn', 'channel'];
             foreach ($required as $field) {
                 if (empty($input[$field])) {
-                    http_response_code(400);
-                    echo json_encode(['error' => "Missing field: $field"]);
-                    break 2;
+                    sendResponse(400, ['error' => "Missing field: $field"]);
                 }
             }
             $result = $client->payout(
@@ -82,23 +179,22 @@ try {
                 $input['msisdn'],
                 $input['channel']
             );
-            echo json_encode(['success' => true, 'data' => $result]);
-            break;
+            sendResponse(200, ['success' => true, 'data' => $result]);
+        } catch (Exception $e) {
+            sendResponse(500, ['error' => $e->getMessage()]);
+        }
+        break;
 
-        default:
-            http_response_code(404);
-            echo json_encode([
-                'error' => 'Unknown action',
-                'available_actions' => [
-                    'create-order'  => 'POST - Create a new checkout order',
-                    'wallet-push'   => 'POST - Trigger USSD push for mobile money',
-                    'order-status'  => 'GET/POST - Check order payment status',
-                    'payout'        => 'POST - Disbursement / payout',
-                ],
-            ]);
-            break;
-    }
-} catch (Exception $e) {
-    http_response_code(500);
-    echo json_encode(['error' => $e->getMessage()]);
+    default:
+        sendResponse(404, [
+            'error' => 'Unknown action',
+            'available_actions' => [
+                'status'        => 'GET - Check if Selcom credentials are valid and API is reachable',
+                'create-order'  => 'POST - Create a new checkout order',
+                'wallet-push'   => 'POST - Trigger USSD push for mobile money',
+                'order-status'  => 'GET/POST - Check order payment status',
+                'payout'        => 'POST - Disbursement / payout',
+            ],
+        ]);
+        break;
 }
