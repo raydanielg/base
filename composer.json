@@ -1,0 +1,19 @@
+{
+    "name": "salamapay/selcomeapi",
+    "description": "Selcom API PHP integration for SalamaPay",
+    "type": "project",
+    "require": {
+        "php": ">=8.1",
+        "ext-curl": "*",
+        "ext-json": "*",
+        "ext-mbstring": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "SelcomApi\\": "src/"
+        }
+    },
+    "config": {
+        "optimize-autoloader": true
+    }
+}
